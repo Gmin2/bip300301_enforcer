@@ -1253,4 +1253,165 @@ mod tests {
         let overspending = build_m6_tx(sc, Amount::from_sat(5_000), &[Amount::from_sat(3_000)]);
         assert!(compute_m6id(overspending, Amount::from_sat(7_000)).is_err());
     }
+
+    // ===========================================================================
+    // BUG REPRODUCERS — LayerTwoLabs Summer 2026 Bug Hunt, Round 1.
+    // Each test PASSES by asserting the *observed* (buggy) behavior. The comment
+    // states what the BIP-300 spec requires. A green run demonstrates each bug.
+    // ===========================================================================
+
+    /// BUG #2 — M2 (ACK Sidechain) message tag diverges from the BIP-300 spec.
+    /// Spec (bitcoin/bips bip-0300.mediawiki AND LayerTwo-Labs bip300.md): 0xD6E1C5BF.
+    /// Enforcer (messages.rs:81):                                          0xD6E1C5DF.
+    /// Consequence: a spec-compliant M2 is silently unrecognised by the parser, so
+    /// sidechain activation ACKs from any spec-following miner are dropped.
+    #[test]
+    fn bug2_m2_tag_diverges_from_spec() {
+        const SPEC_M2_TAG: [u8; 4] = [0xD6, 0xE1, 0xC5, 0xBF];
+
+        // The enforcer's constant does not match the spec.
+        assert_eq!(M2AckSidechain::TAG, [0xD6, 0xE1, 0xC5, 0xDF]);
+        assert_ne!(
+            M2AckSidechain::TAG,
+            SPEC_M2_TAG,
+            "enforcer M2 tag unexpectedly matched the spec"
+        );
+
+        // A spec-compliant M2 (0xD6E1C5BF) is NOT recognised by the parser.
+        let mut spec_m2 = Vec::new();
+        spec_m2.extend_from_slice(&SPEC_M2_TAG);
+        spec_m2.push(0x01); // sidechain number
+        spec_m2.extend_from_slice(&[0u8; 32]); // description hash
+        let spec_script = ScriptBuf::new_op_return(PushBytesBuf::try_from(spec_m2).unwrap());
+        assert!(
+            CoinbaseMessage::parse(&spec_script).is_err(),
+            "spec-compliant M2 should be rejected by the buggy parser"
+        );
+
+        // The enforcer's own (non-spec) M2 IS recognised.
+        let mut own_m2 = Vec::new();
+        own_m2.extend_from_slice(&M2AckSidechain::TAG);
+        own_m2.push(0x01);
+        own_m2.extend_from_slice(&[0u8; 32]);
+        let own_script = ScriptBuf::new_op_return(PushBytesBuf::try_from(own_m2).unwrap());
+        assert!(
+            CoinbaseMessage::parse(&own_script).is_ok(),
+            "enforcer's own M2 tag should parse"
+        );
+    }
+
+    /// BUG #11 — sidechain title >= 256 bytes is silently truncated by
+    /// `title.len() as u8` (messages.rs:928). A 256-byte title writes a length
+    /// prefix of 0, so it round-trips to an EMPTY title — producer and parser
+    /// disagree on the proposal contents.
+    #[test]
+    fn bug11_long_title_silently_truncated() {
+        let original_title = "A".repeat(256); // 256 & 0xFF == 0
+        let declaration = SidechainDeclaration {
+            title: original_title.clone(),
+            description: "desc".to_owned(),
+            hash_id_1: [1u8; 32],
+            hash_id_2: [2u8; 20],
+        };
+        let (tx_out, _desc) =
+            create_sidechain_proposal(SidechainNumber(7), &declaration).expect("build M1");
+
+        let (_rest, msg) = CoinbaseMessage::parse(&tx_out.script_pubkey).expect("parse M1");
+        let CoinbaseMessage::M1ProposeSidechain(m1) = msg else {
+            panic!("expected M1");
+        };
+        let parsed: SidechainDeclaration = (&m1.description).try_into().expect("parse declaration");
+
+        // BUG: a 256-byte title round-trips to an empty title.
+        assert_ne!(
+            parsed.title, original_title,
+            "title should have been corrupted by u8 truncation"
+        );
+        assert_eq!(
+            parsed.title, "",
+            "256-byte title truncates to empty via `len() as u8`"
+        );
+    }
+
+    /// BUG (forknet replay protection): forknet serializes any tx whose
+    /// `nVersion == 12566463` (0x00BFBFBF) with an EXTRA byte (0x3f) right after
+    /// the version field (drivechain-forknet src/primitives/transaction.h:256).
+    /// The enforcer ingests raw block bytes (`getblock <hash> 0`) and decodes
+    /// them with stock rust-bitcoin (validator/task/mod.rs:1387:
+    /// `bitcoin::consensus::deserialize`), which knows nothing about that byte.
+    /// So a block containing such a tx fails to deserialize -> enforcer sync
+    /// halts (fetch_blocks_batch `?` at mod.rs:1618).
+    #[test]
+    fn bug_forknet_replay_version_breaks_enforcer_decode() {
+        // EXACTLY the bytes forknet emits for a minimal nVersion=12566463 tx
+        // (1 input, 1 output). forknet's own bitcoin-tx decodes this to
+        // txid 305f15702a8b62a8246fe8e6d0e9e46329d40e67887de76b24a75127e62c92fb.
+        let forknet_bytes = hex::decode(
+            "bfbfbf003f0100000000000000000000000000000000000000000000000000000000\
+             000000000000000000ffffffff0100e1f50500000000015100000000",
+        )
+        .unwrap();
+
+        // The enforcer's decoder (stock rust-bitcoin 0.32.9) CANNOT parse what
+        // forknet actually puts on the wire: it reads the 0x3f as a 63-input
+        // CompactSize and runs off the end of the buffer.
+        let decoded = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&forknet_bytes);
+        assert!(
+            decoded.is_err(),
+            "enforcer's rust-bitcoin must FAIL to decode forknet's replay-version tx; \
+             got {decoded:?}"
+        );
+
+        // Same logical tx serialized the stock way (no 0x3f byte) DOES decode in
+        // rust-bitcoin -- proving the extra byte is the sole cause -- and yields
+        // a txid that DIFFERS from forknet's (305f1570...), because forknet hashes
+        // the 0x3f byte into the txid preimage. The two impls disagree on both
+        // parseability AND txid for the same logical transaction.
+        let stock_bytes = hex::decode(
+            "bfbfbf000100000000000000000000000000000000000000000000000000000000\
+             000000000000000000ffffffff0100e1f50500000000015100000000",
+        )
+        .unwrap();
+        let stock_tx = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&stock_bytes)
+            .expect("stock serialization decodes fine in rust-bitcoin");
+        assert_eq!(stock_tx.version.0, 12566463);
+        assert_ne!(
+            stock_tx.compute_txid().to_string(),
+            "305f15702a8b62a8246fe8e6d0e9e46329d40e67887de76b24a75127e62c92fb",
+            "enforcer and forknet compute different txids for the same logical tx"
+        );
+    }
+
+    /// END-TO-END: this is a REAL block mined and accepted by a forknet v31
+    /// regtest node (height 131), produced by SUBMISSION/poc_bug_replay_block.sh.
+    /// It contains a nVersion=12566463 tx. This is byte-identical to what the
+    /// enforcer receives from `getblock <hash> 0`. The enforcer's block-decode
+    /// path (validator/task/mod.rs:1387 `bitcoin::consensus::deserialize::<Block>`)
+    /// FAILS on it -> the enforcer cannot process the block -> sync halts.
+    #[test]
+    fn bug_forknet_replay_real_block_breaks_enforcer_decode() {
+        let raw_block = hex::decode(
+            "000000205b3a722767f5865acc280f019059247d6937b5cd37a6907f893603512d4bd632\
+             5fe23cd446064be5776bd16e06238f8b3164d38ac28870f09ea06c19d199130892751\
+             86affff7f200100000002020000000001010000000000000000000000000000000000\
+             000000000000000000000000000000ffffffff0402830000feffffff0200f2052a0100\
+             0000160014c5a0207c74c9a14edc1600ba5f8ed3553fce5bc900000000000000002666\
+             a24aa21a9edbaddcc487d8e125e0c25b83370e4178d3d85697eea23134f44ec081a845\
+             cf4df0120000000000000000000000000000000000000000000000000000000000000000\
+             82000000bfbfbf003f000101e7c6ab9a2863119da4dfbe8903b0d018ef0247c424fd92\
+             dc47ab817e6b88bc530000000000ffffffff01c0aff62901000000160014ae06f0bc6a\
+             e09651afc0677401d63de92562e2aa0247304402205f5150c3f2ed0e6345eda6f8f341\
+             e5d19495a086e004c1847802906044bf291702201ac0ee897c7aea4e01ff4b1d538fb6\
+             2cdfbedd7a6e806b749f1b1314faaa10c301210216c77b54531666b2334505b37f5aeb\
+             4413efdc3c1891521e808295adfe209d1200000000",
+        )
+        .unwrap();
+
+        let decoded = bitcoin::consensus::deserialize::<bitcoin::Block>(&raw_block);
+        assert!(
+            decoded.is_err(),
+            "enforcer's rust-bitcoin must FAIL to decode a real forknet block \
+             containing a nVersion=12566463 tx; got Ok"
+        );
+    }
 }

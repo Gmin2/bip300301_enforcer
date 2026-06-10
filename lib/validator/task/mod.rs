@@ -1675,7 +1675,7 @@ impl BlockHandler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
+    use std::{borrow::Cow, env, str::FromStr};
 
     use bitcoin::{
         Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, hashes::Hash as _,
@@ -1686,10 +1686,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        messages::{M4AckBundles, M8BmmRequest, create_m5_deposit_output},
+        messages::{M4AckBundles, M7BmmAccept, M8BmmRequest, create_m5_deposit_output},
         types::{
-            BmmCommitment, BmmCommitments, Ctip, M6id, SidechainDescription, SidechainNumber,
-            SidechainProposal,
+            BlindedM6, BmmCommitment, BmmCommitments, Ctip, M6id, SidechainDescription,
+            SidechainNumber, SidechainProposal,
         },
         validator::test_utils::{create_test_dbs, test_block_header, test_m6id, test_sidechain},
     };
@@ -1755,6 +1755,49 @@ mod tests {
                 ..TxIn::default()
             }],
             output: vec![treasury_output, address_output],
+        }
+    }
+
+    fn build_blinded_m6(fee: Amount, payouts: &[Amount]) -> BlindedM6<'static> {
+        let mut output = vec![TxOut {
+            script_pubkey: ScriptBuf::new_op_return(fee.to_sat().to_be_bytes()),
+            value: Amount::ZERO,
+        }];
+        output.extend(payouts.iter().map(|value| TxOut {
+            script_pubkey: ScriptBuf::new(),
+            value: *value,
+        }));
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![],
+            output,
+        };
+        BlindedM6::try_from(Cow::Owned(tx)).expect("test blinded M6 must be valid")
+    }
+
+    fn build_unapproved_m6_tx(
+        sidechain_number: SidechainNumber,
+        old_ctip: Ctip,
+        payout: Amount,
+    ) -> Transaction {
+        Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: old_ctip.outpoint,
+                ..TxIn::default()
+            }],
+            output: vec![
+                TxOut {
+                    script_pubkey: crate::types::op_drivechain_script(sidechain_number),
+                    value: old_ctip.value - payout,
+                },
+                TxOut {
+                    script_pubkey: ScriptBuf::new(),
+                    value: payout,
+                },
+            ],
         }
     }
 
@@ -1916,6 +1959,417 @@ mod tests {
     }
 
     #[test]
+    fn bug_multiple_m8_same_sidechain_is_nonfatal_in_block() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let sc = SidechainNumber(1);
+        let accepted_hstar = [0x42; 32];
+        let rejected_hstar = [0x43; 32];
+
+        let accepted_m8 = build_m8_tx(sc, accepted_hstar, prev_hash);
+        let rejected_m8 = build_m8_tx(sc, rejected_hstar, prev_hash);
+        let mut block = build_test_block(prev_hash, vec![accepted_m8, rejected_m8.clone()]);
+        let m7_script: ScriptBuf = M7BmmAccept {
+            sidechain_number: sc,
+            sidechain_block_hash: BmmCommitment(accepted_hstar),
+        }
+        .try_into()
+        .into_diagnostic()?;
+        block.txdata[0].output.push(TxOut {
+            script_pubkey: m7_script,
+            value: Amount::ZERO,
+        });
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        let mut accepted: BmmCommitments = LinkedHashMap::new();
+        accepted.insert(sc, BmmCommitment(accepted_hstar));
+        let err = test_handler(&dbs)
+            .handle_transaction(&rwtxn, Some(&accepted), &prev_hash, &rejected_m8)
+            .expect_err("second same-slot M8 with different h* must be rejected");
+        assert!(matches!(
+            err,
+            error::HandleTransaction::M8(error::HandleM8::NotAcceptedByMiners)
+        ));
+        assert!(
+            !err.is_fatal(),
+            "mismatched same-slot M8 is treated as a non-fatal tx error"
+        );
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        assert_eq!(
+            dbs.current_chain_tip.get(&rwtxn, &()).into_diagnostic()?,
+            block.block_hash(),
+            "block is accepted even though it contains two M8 requests for the same sidechain"
+        );
+        let block_info = dbs
+            .block_hashes
+            .get_block_info(&rwtxn, &block.block_hash())
+            .into_diagnostic()?;
+        assert_eq!(
+            block_info.bmm_commitments.get(&sc),
+            Some(&BmmCommitment(accepted_hstar)),
+            "only the M7-accepted h* is recorded while the invalid extra M8 remains in the accepted block"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_ctip_spend_to_non_drivechain_output_is_ignored() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x66; 32]),
+                vout: 0,
+            },
+            value: Amount::from_sat(100_000),
+        };
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        let theft_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: old_ctip.outpoint,
+                ..TxIn::default()
+            }],
+            output: vec![TxOut {
+                script_pubkey: ScriptBuf::new(),
+                value: old_ctip.value - Amount::from_sat(1_000),
+            }],
+        };
+
+        assert!(
+            test_handler(&dbs)
+                .handle_m5_m6(&rwtxn, Cow::Borrowed(&theft_tx))
+                .into_diagnostic()?
+                .is_none(),
+            "CTIP spend without a first OP_DRIVECHAIN output is ignored"
+        );
+
+        let prev_hash = BlockHash::all_zeros();
+        let block = build_test_block(prev_hash, vec![theft_tx]);
+        let block_hash = block.block_hash();
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        assert_eq!(
+            dbs.current_chain_tip.get(&rwtxn, &()).into_diagnostic()?,
+            block_hash,
+            "block is accepted even though it spends the CTIP away"
+        );
+        let tracked_ctip = dbs
+            .active_sidechains
+            .ctip()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(tracked_ctip.outpoint, old_ctip.outpoint);
+        assert_eq!(tracked_ctip.value, old_ctip.value);
+        Ok(())
+    }
+
+    #[test]
+    fn bug_unapproved_m6_that_spends_ctip_is_nonfatal_in_block() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x55; 32]),
+                vout: 0,
+            },
+            value: Amount::from_sat(100_000),
+        };
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        let theft_m6 = build_unapproved_m6_tx(sc, old_ctip, Amount::from_sat(10_000));
+        let err = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&theft_m6))
+            .expect_err("bundle was never proposed or approved");
+        assert!(matches!(err, error::HandleM5M6::InvalidM6));
+        assert!(
+            !err.is_fatal(),
+            "unapproved CTIP-spending withdrawal is treated as a non-fatal tx error"
+        );
+
+        let prev_hash = BlockHash::all_zeros();
+        let block = build_test_block(prev_hash, vec![theft_m6.clone()]);
+        let block_hash = block.block_hash();
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        assert_eq!(
+            dbs.current_chain_tip.get(&rwtxn, &()).into_diagnostic()?,
+            block_hash,
+            "block is accepted even though it contains the unapproved M6"
+        );
+        let tracked_ctip = dbs
+            .active_sidechains
+            .ctip()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(tracked_ctip.outpoint, old_ctip.outpoint);
+        assert_eq!(tracked_ctip.value, old_ctip.value);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live forknet tx data exported by SUBMISSION/poc_combined_ctip_theft.sh"]
+    fn bug_combined_forknet_ctip_theft_from_env() -> Result<()> {
+        let theft_tx_hex = env::var("BIP300301_COMBINED_THEFT_TX_HEX").into_diagnostic()?;
+        let old_ctip_txid =
+            Txid::from_str(&env::var("BIP300301_COMBINED_CTIP_TXID").into_diagnostic()?)
+                .into_diagnostic()?;
+        let old_ctip_vout =
+            u32::from_str(&env::var("BIP300301_COMBINED_CTIP_VOUT").into_diagnostic()?)
+                .into_diagnostic()?;
+        let old_ctip_value_sat =
+            u64::from_str(&env::var("BIP300301_COMBINED_CTIP_VALUE_SAT").into_diagnostic()?)
+                .into_diagnostic()?;
+        let forknet_theft_txid =
+            Txid::from_str(&env::var("BIP300301_COMBINED_THEFT_TXID").into_diagnostic()?)
+                .into_diagnostic()?;
+
+        let theft_tx_bytes = hex::decode(theft_tx_hex).into_diagnostic()?;
+        let theft_tx: Transaction =
+            bitcoin::consensus::deserialize(&theft_tx_bytes).into_diagnostic()?;
+
+        assert_eq!(
+            theft_tx.compute_txid(),
+            forknet_theft_txid,
+            "enforcer decoded the exact forknet-mined theft transaction"
+        );
+
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: old_ctip_txid,
+                vout: old_ctip_vout,
+            },
+            value: Amount::from_sat(old_ctip_value_sat),
+        };
+
+        assert!(
+            theft_tx
+                .input
+                .iter()
+                .any(|input| input.previous_output == old_ctip.outpoint),
+            "forknet-mined transaction spends the enforcer-tracked CTIP"
+        );
+        assert!(
+            theft_tx
+                .output
+                .first()
+                .is_none_or(|output| parse_op_drivechain(output.script_pubkey.as_bytes()).is_err()),
+            "theft transaction pays to a normal first output, not a new treasury"
+        );
+
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        assert!(
+            test_handler(&dbs)
+                .handle_m5_m6(&rwtxn, Cow::Borrowed(&theft_tx))
+                .into_diagnostic()?
+                .is_none(),
+            "enforcer ignores the CTIP spend because first output is not OP_DRIVECHAIN"
+        );
+
+        let prev_hash = BlockHash::all_zeros();
+        let block = build_test_block(prev_hash, vec![theft_tx]);
+        let block_hash = block.block_hash();
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+
+        assert_eq!(
+            dbs.current_chain_tip.get(&rwtxn, &()).into_diagnostic()?,
+            block_hash,
+            "enforcer accepts a block containing the forknet-mined CTIP theft tx"
+        );
+        let tracked_ctip = dbs
+            .active_sidechains
+            .ctip()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(
+            tracked_ctip.outpoint, old_ctip.outpoint,
+            "enforcer still tracks the now-spent old CTIP"
+        );
+        assert_eq!(tracked_ctip.value, old_ctip.value);
+
+        println!("forknet theft txid: {forknet_theft_txid}");
+        println!(
+            "spent CTIP: {}:{}",
+            old_ctip.outpoint.txid, old_ctip.outpoint.vout
+        );
+        println!(
+            "stale enforcer CTIP: {}:{}",
+            tracked_ctip.outpoint.txid, tracked_ctip.outpoint.vout
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live forknet tx data exported by SUBMISSION/poc_combined_equal_value_ctip_stale.sh"]
+    fn bug_combined_forknet_equal_value_ctip_roll_from_env() -> Result<()> {
+        let roll_tx_hex = env::var("BIP300301_EQUAL_VALUE_ROLL_TX_HEX").into_diagnostic()?;
+        let old_ctip_txid =
+            Txid::from_str(&env::var("BIP300301_EQUAL_VALUE_CTIP_TXID").into_diagnostic()?)
+                .into_diagnostic()?;
+        let old_ctip_vout =
+            u32::from_str(&env::var("BIP300301_EQUAL_VALUE_CTIP_VOUT").into_diagnostic()?)
+                .into_diagnostic()?;
+        let old_ctip_value_sat =
+            u64::from_str(&env::var("BIP300301_EQUAL_VALUE_CTIP_VALUE_SAT").into_diagnostic()?)
+                .into_diagnostic()?;
+        let forknet_roll_txid =
+            Txid::from_str(&env::var("BIP300301_EQUAL_VALUE_ROLL_TXID").into_diagnostic()?)
+                .into_diagnostic()?;
+
+        let roll_tx_bytes = hex::decode(roll_tx_hex).into_diagnostic()?;
+        let roll_tx: Transaction =
+            bitcoin::consensus::deserialize(&roll_tx_bytes).into_diagnostic()?;
+
+        assert_eq!(
+            roll_tx.compute_txid(),
+            forknet_roll_txid,
+            "enforcer decoded the exact forknet-mined equal-value CTIP roll"
+        );
+
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: old_ctip_txid,
+                vout: old_ctip_vout,
+            },
+            value: Amount::from_sat(old_ctip_value_sat),
+        };
+
+        assert!(
+            roll_tx
+                .input
+                .iter()
+                .any(|input| input.previous_output == old_ctip.outpoint),
+            "forknet-mined roll spends the enforcer-tracked CTIP"
+        );
+        let Some(first_output) = roll_tx.output.first() else {
+            bail!("equal-value CTIP roll must have a first output");
+        };
+        let sidechain_number = match parse_op_drivechain(first_output.script_pubkey.as_bytes()) {
+            Ok((_, sidechain_number)) => sidechain_number,
+            Err(_) => bail!("equal-value CTIP roll first output must parse as OP_DRIVECHAIN"),
+        };
+        assert_eq!(sidechain_number, SidechainNumber(1));
+        assert_eq!(
+            first_output.value, old_ctip.value,
+            "new treasury output has the same value as the old CTIP"
+        );
+
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        assert!(
+            test_handler(&dbs)
+                .handle_m5_m6(&rwtxn, Cow::Borrowed(&roll_tx))
+                .into_diagnostic()?
+                .is_none(),
+            "enforcer ignores equal-value CTIP rolls"
+        );
+
+        let prev_hash = BlockHash::all_zeros();
+        let block = build_test_block(prev_hash, vec![roll_tx.clone()]);
+        let block_hash = block.block_hash();
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        assert_eq!(
+            dbs.current_chain_tip.get(&rwtxn, &()).into_diagnostic()?,
+            block_hash,
+            "enforcer accepts a block containing the forknet-mined equal-value CTIP roll"
+        );
+
+        let tracked_ctip = dbs
+            .active_sidechains
+            .ctip()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(
+            tracked_ctip.outpoint, old_ctip.outpoint,
+            "enforcer still tracks the spent old CTIP"
+        );
+
+        let real_new_ctip = OutPoint {
+            txid: forknet_roll_txid,
+            vout: 0,
+        };
+        let followup_deposit =
+            build_m5_deposit_tx(sc, real_new_ctip, old_ctip.value, Amount::from_sat(1_000));
+        let err = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&followup_deposit))
+            .expect_err("deposit spending the real forknet CTIP must fail against stale DB");
+        assert!(matches!(err, error::HandleM5M6::OldCtipUnspent { .. }));
+        assert!(err.is_fatal());
+
+        println!("forknet equal-value roll txid: {forknet_roll_txid}");
+        println!(
+            "spent old CTIP: {}:{}",
+            old_ctip.outpoint.txid, old_ctip.outpoint.vout
+        );
+        println!("real new CTIP: {}:0", forknet_roll_txid);
+        println!(
+            "stale enforcer CTIP: {}:{}",
+            tracked_ctip.outpoint.txid, tracked_ctip.outpoint.vout
+        );
+        Ok(())
+    }
+
+    #[test]
     fn connect_then_disconnect_restores_db_state() -> Result<()> {
         let (_dir, dbs) = create_test_dbs()?;
         let mut rwtxn = dbs.write_txn().into_diagnostic()?;
@@ -2059,6 +2513,301 @@ mod tests {
             .expect_err("spending wrong outpoint must error");
         assert!(matches!(err, error::HandleM5M6::OldCtipUnspent { .. }));
         assert!(err.is_fatal());
+        Ok(())
+    }
+
+    #[test]
+    fn bug_generate_suffix_txs_chains_m6_to_payout_output() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x11; 32]),
+                vout: 0,
+            },
+            value: Amount::from_sat(100_000),
+        };
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        let first_blinded = build_blinded_m6(Amount::from_sat(10), &[Amount::from_sat(1_000)]);
+        let first_m6id = first_blinded.compute_m6id();
+        let first_m6 = first_blinded
+            .into_m6(sc, old_ctip.outpoint, old_ctip.value)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, first_m6id, 0)
+            .into_diagnostic()?;
+        set_vote_count(
+            &mut rwtxn,
+            &dbs,
+            &sc,
+            first_m6id,
+            Thresholds::SHORT.withdrawal_bundle_inclusion_threshold + 1,
+        );
+
+        let Some((Either::Right((_sc, m6id, _sequence_number)), first_diff)) = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&first_m6))
+            .into_diagnostic()?
+        else {
+            panic!("first withdrawal should be accepted");
+        };
+        assert_eq!(m6id, first_m6id);
+        first_diff
+            .apply(&mut rwtxn, &dbs.active_sidechains, 0)
+            .into_diagnostic()?;
+
+        assert_eq!(
+            dbs.active_sidechains
+                .ctip()
+                .get(&rwtxn, &sc)
+                .into_diagnostic()?
+                .outpoint
+                .vout,
+            0,
+            "validator records the new treasury output at vout 0"
+        );
+
+        let next_ctip_value = first_m6.output[0].value;
+        let correct_next_ctip_outpoint = OutPoint {
+            txid: first_m6.compute_txid(),
+            vout: 0,
+        };
+        let wallet_next_ctip_outpoint = OutPoint {
+            txid: first_m6.compute_txid(),
+            vout: (first_m6.output.len() - 1) as u32,
+        };
+        assert_ne!(
+            wallet_next_ctip_outpoint, correct_next_ctip_outpoint,
+            "wallet/mine.rs currently uses output.len() - 1, i.e. the payout output"
+        );
+
+        let second_blinded = build_blinded_m6(Amount::from_sat(20), &[Amount::from_sat(2_000)]);
+        let second_m6id = second_blinded.compute_m6id();
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, second_m6id, 0)
+            .into_diagnostic()?;
+        set_vote_count(
+            &mut rwtxn,
+            &dbs,
+            &sc,
+            second_m6id,
+            Thresholds::SHORT.withdrawal_bundle_inclusion_threshold + 1,
+        );
+
+        let second_wallet_m6 = second_blinded
+            .clone()
+            .into_m6(sc, wallet_next_ctip_outpoint, next_ctip_value)
+            .into_diagnostic()?;
+        let err = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&second_wallet_m6))
+            .expect_err("wallet-chained second withdrawal must spend the wrong CTIP");
+        assert!(matches!(err, error::HandleM5M6::OldCtipUnspent { .. }));
+        assert!(err.is_fatal());
+
+        let second_correct_m6 = second_blinded
+            .into_m6(sc, correct_next_ctip_outpoint, next_ctip_value)
+            .into_diagnostic()?;
+        assert!(
+            matches!(
+                test_handler(&dbs)
+                    .handle_m5_m6(&rwtxn, Cow::Borrowed(&second_correct_m6))
+                    .into_diagnostic()?,
+                Some((Either::Right(_), _))
+            ),
+            "the same approved bundle succeeds when it spends vout 0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_equal_value_ctip_roll_leaves_validator_stale() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x22; 32]),
+                vout: 0,
+            },
+            value: Amount::from_sat(50_000),
+        };
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        let ctip_roll = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: old_ctip.outpoint,
+                    ..TxIn::default()
+                },
+                // A real transaction can use an unrelated input to pay fees
+                // while recreating the treasury output at the same value.
+                TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x33; 32]),
+                        vout: 0,
+                    },
+                    ..TxIn::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    script_pubkey: crate::types::op_drivechain_script(sc),
+                    value: old_ctip.value,
+                },
+                TxOut {
+                    script_pubkey: ScriptBuf::new(),
+                    value: Amount::from_sat(1_000),
+                },
+            ],
+        };
+
+        assert!(
+            test_handler(&dbs)
+                .handle_m5_m6(&rwtxn, Cow::Borrowed(&ctip_roll))
+                .into_diagnostic()?
+                .is_none(),
+            "equal-value CTIP spend is silently ignored instead of updating or rejecting"
+        );
+        assert_eq!(
+            dbs.active_sidechains
+                .ctip()
+                .get(&rwtxn, &sc)
+                .into_diagnostic()?
+                .outpoint,
+            old_ctip.outpoint,
+            "validator still tracks the spent old CTIP"
+        );
+
+        let real_ctip_after_roll = OutPoint {
+            txid: ctip_roll.compute_txid(),
+            vout: 0,
+        };
+        let followup_deposit = build_m5_deposit_tx(
+            sc,
+            real_ctip_after_roll,
+            old_ctip.value,
+            Amount::from_sat(5_000),
+        );
+        let err = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&followup_deposit))
+            .expect_err("follow-up deposit spends the real CTIP, not the stale DB CTIP");
+        assert!(matches!(err, error::HandleM5M6::OldCtipUnspent { .. }));
+        assert!(err.is_fatal());
+
+        dbs.active_sidechains
+            .put_ctip(
+                &mut rwtxn,
+                sc,
+                &Ctip {
+                    outpoint: real_ctip_after_roll,
+                    value: old_ctip.value,
+                },
+            )
+            .into_diagnostic()?;
+        assert!(
+            matches!(
+                test_handler(&dbs)
+                    .handle_m5_m6(&rwtxn, Cow::Borrowed(&followup_deposit))
+                    .into_diagnostic()?,
+                Some((Either::Left(_), _))
+            ),
+            "the same follow-up deposit succeeds if the CTIP was advanced"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bug_malformed_op_drivechain_prefix_is_accepted_as_ctip() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(sc.0, 0))
+            .into_diagnostic()?;
+
+        let old_ctip = Ctip {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x44; 32]),
+                vout: 0,
+            },
+            value: Amount::from_sat(25_000),
+        };
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sc, &old_ctip)
+            .into_diagnostic()?;
+
+        // OP_DRIVECHAIN PUSH1 <slot> OP_TRUE OP_FALSE.  The enforcer parser
+        // checks OP_TRUE but returns it plus the trailing OP_FALSE as
+        // unconsumed rest; callers ignore that rest.
+        let malformed_treasury_script = ScriptBuf::from_bytes(vec![
+            crate::types::OP_DRIVECHAIN.to_u8(),
+            0x01,
+            sc.0,
+            0x51,
+            0x00,
+        ]);
+        let (rest, parsed_sc) = parse_op_drivechain(malformed_treasury_script.as_bytes())
+            .map_err(|err| miette::miette!("parser unexpectedly rejected prefix: {err}"))?;
+        assert_eq!(parsed_sc, sc);
+        assert_eq!(rest, &[0x51, 0x00]);
+        assert_ne!(
+            malformed_treasury_script.len(),
+            crate::types::op_drivechain_script(sc).len(),
+            "Bitcoin Core's drivechain script recognizer requires the exact 4-byte form"
+        );
+
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: old_ctip.outpoint,
+                ..TxIn::default()
+            }],
+            output: vec![
+                TxOut {
+                    script_pubkey: malformed_treasury_script,
+                    value: old_ctip.value + Amount::from_sat(1_000),
+                },
+                TxOut {
+                    script_pubkey: ScriptBuf::new_op_return(
+                        bitcoin::script::PushBytesBuf::try_from(b"sidechain_address".to_vec())
+                            .unwrap(),
+                    ),
+                    value: Amount::ZERO,
+                },
+            ],
+        };
+
+        let Some((Either::Left(deposit), diff)) = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&tx))
+            .into_diagnostic()?
+        else {
+            panic!("malformed-prefix CTIP should not be accepted as a deposit");
+        };
+        assert_eq!(deposit.value, Amount::from_sat(1_000));
+        assert_eq!(
+            diff.new_ctip.outpoint,
+            OutPoint {
+                txid: tx.compute_txid(),
+                vout: 0,
+            },
+            "validator advances CTIP to a non-canonical drivechain script"
+        );
         Ok(())
     }
 
