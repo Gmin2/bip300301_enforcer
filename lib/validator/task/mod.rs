@@ -1823,7 +1823,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        messages::{M4AckBundles, M8BmmRequest, create_m5_deposit_output},
+        messages::{M4AckBundles, M7BmmAccept, M8BmmRequest, create_m5_deposit_output},
         types::{
             BmmCommitment, BmmCommitments, Ctip, M6id, SidechainDescription, SidechainNumber,
             SidechainProposal,
@@ -2089,6 +2089,141 @@ mod tests {
     }
 
     #[test]
+    fn handle_block_batch_broadcasts_event_before_failed_batch_rolls_back() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let handler = test_handler(&dbs);
+        let prev_hash = BlockHash::all_zeros();
+        let proposal = SidechainProposal {
+            sidechain_number: SidechainNumber(1),
+            description: SidechainDescription(vec![0x00, b'b', b'a', b't', b'c', b'h']),
+        };
+        let proposal_id = proposal.compute_id();
+
+        let block_a = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![TxOut {
+                    script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M1ProposeSidechain(
+                        M1ProposeSidechain {
+                            sidechain_number: proposal.sidechain_number,
+                            description: proposal.description.clone(),
+                        },
+                    ))
+                    .into_diagnostic()?,
+                    value: Amount::ZERO,
+                }],
+                ..Default::default()
+            },
+        );
+        let block_a_hash = block_a.header.block_hash();
+        let invalid_m8 = build_m8_tx(SidechainNumber(1), [0x42; 32], block_a_hash);
+        let block_b = build_test_block(
+            block_a_hash,
+            TestBlockParts {
+                extra_txs: vec![invalid_m8],
+                ..Default::default()
+            },
+        );
+
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block_a.header, 0), (block_b.header, 1)])
+            .into_diagnostic()?;
+        let (event_tx, mut event_rx) = async_broadcast::broadcast(16);
+
+        assert!(
+            handler
+                .handle_block_batch(&mut rwtxn, &[block_a, block_b], &event_tx)
+                .is_err(),
+            "second block should fail and abort the batch"
+        );
+
+        let event = event_rx
+            .try_recv()
+            .expect("first block event was broadcast before batch commit");
+        let Event::ConnectBlock { block_info, .. } = event else {
+            panic!("expected connect-block event");
+        };
+        assert!(
+            block_info
+                .events
+                .iter()
+                .any(|event| matches!(event, BlockEvent::SidechainProposal { .. })),
+            "broadcast event includes the uncommitted sidechain proposal"
+        );
+
+        drop(rwtxn);
+        let rotxn = dbs.read_txn().into_diagnostic()?;
+        assert!(
+            dbs.proposal_id_to_sidechain
+                .try_get(&rotxn, &proposal_id)
+                .into_diagnostic()?
+                .is_none(),
+            "the proposal was rolled back because the batch was never committed"
+        );
+        assert!(
+            dbs.current_chain_tip
+                .try_get(&rotxn, &())
+                .into_diagnostic()?
+                .is_none(),
+            "the emitted connect event has no committed chain tip"
+        );
+
+        Ok(())
+    }
+
+    /// BIP 301 M8: only one BMM Request is allowed in each main block per
+    /// sidechain. The current block validator checks each request independently,
+    /// so two distinct transactions matching the same M7 are both accepted.
+    #[test]
+    fn connect_block_accepts_duplicate_m8_requests_for_same_sidechain() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let sc = SidechainNumber(1);
+        let sidechain_block_hash = [0x42; 32];
+
+        let m7_output = TxOut {
+            script_pubkey: M7BmmAccept {
+                sidechain_number: sc,
+                sidechain_block_hash: BmmCommitment(sidechain_block_hash),
+            }
+            .try_into()
+            .into_diagnostic()?,
+            value: Amount::ZERO,
+        };
+        let m8_tx_1 = build_m8_tx(sc, sidechain_block_hash, prev_hash);
+        let mut m8_tx_2 = build_m8_tx(sc, sidechain_block_hash, prev_hash);
+        m8_tx_2.input[0].sequence = bitcoin::Sequence(1);
+        assert_ne!(m8_tx_1.compute_txid(), m8_tx_2.compute_txid());
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![m7_output],
+                extra_txs: vec![m8_tx_1, m8_tx_2],
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        let event = test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        let Event::ConnectBlock { block_info, .. } = event else {
+            panic!("expected connect-block event");
+        };
+        assert_eq!(block_info.bmm_commitments.len(), 1);
+        assert_eq!(
+            block_info.bmm_commitments.get(&sc),
+            Some(&BmmCommitment(sidechain_block_hash)),
+        );
+        Ok(())
+    }
+
+    #[test]
     fn connect_then_disconnect_restores_db_state() -> Result<()> {
         let (_dir, dbs) = create_test_dbs()?;
         let mut rwtxn = dbs.write_txn().into_diagnostic()?;
@@ -2213,6 +2348,59 @@ mod tests {
         Ok(())
     }
 
+    /// BIP 300 M5: a deposit transaction is valid only if it has exactly one
+    /// OP_DRIVECHAIN output. The current validator only rejects duplicates for
+    /// the same sidechain and accepts one transaction depositing to many slots.
+    #[test]
+    fn handle_m5_accepts_multiple_drivechain_outputs_for_different_sidechains() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc1 = SidechainNumber(1);
+        let sc2 = SidechainNumber(2);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc1, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc2, &test_sidechain(2, 0))
+            .into_diagnostic()?;
+
+        let address_output = |address: &'static [u8]| TxOut {
+            script_pubkey: ScriptBuf::new_op_return(
+                bitcoin::script::PushBytesBuf::try_from(address.to_vec()).unwrap(),
+            ),
+            value: Amount::ZERO,
+        };
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::default(),
+                ..TxIn::default()
+            }],
+            output: vec![
+                create_m5_deposit_output(sc1, Amount::ZERO, Amount::from_sat(10_000)),
+                address_output(b"sidechain_1_address"),
+                create_m5_deposit_output(sc2, Amount::ZERO, Amount::from_sat(20_000)),
+                address_output(b"sidechain_2_address"),
+            ],
+        };
+
+        let Some(DepositsOrSuccessfulWithdrawal::M5Deposits { deposits, diff }) =
+            test_handler(&dbs)
+                .handle_m5_m6(&rwtxn, Cow::Borrowed(&tx))
+                .into_diagnostic()?
+        else {
+            panic!("current validator accepts the multi-sidechain M5 as deposits");
+        };
+        assert_eq!(deposits.len(), 2);
+        assert_eq!(deposits[&sc1].value, Amount::from_sat(10_000));
+        assert_eq!(deposits[&sc2].value, Amount::from_sat(20_000));
+        assert_eq!(diff.new_ctips.len(), 2);
+        assert!(diff.new_ctips.contains_key(&sc1));
+        assert!(diff.new_ctips.contains_key(&sc2));
+        Ok(())
+    }
+
     #[test]
     fn handle_m5_m6_old_ctip_unspent_is_not_fatal() -> Result<()> {
         let (_dir, dbs) = create_test_dbs()?;
@@ -2295,6 +2483,172 @@ mod tests {
                 if sidechain_number == sc
         ));
         assert!(!err.is_fatal());
+        Ok(())
+    }
+
+    /// BIP 300 M6 requires a zero-value OP_RETURN fee marker as the second
+    /// output. The current validator computes that marker for the blinded hash
+    /// but accepts the real M6 transaction even when the marker output is absent.
+    #[test]
+    fn handle_m5_m6_accepts_m6_without_fee_marker_output() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        let old_outpoint = OutPoint {
+            txid: Txid::from_byte_array([0x66; 32]),
+            vout: 0,
+        };
+        let old_value = Amount::from_sat(10_000);
+        let new_value = Amount::from_sat(9_000);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(
+                &mut rwtxn,
+                sc,
+                &Ctip {
+                    outpoint: old_outpoint,
+                    value: old_value,
+                },
+            )
+            .into_diagnostic()?;
+
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: old_outpoint,
+                ..TxIn::default()
+            }],
+            output: vec![create_m5_deposit_output(sc, Amount::ZERO, new_value)],
+        };
+        assert_eq!(tx.output.len(), 1, "sanity: no second OP_RETURN fee output");
+        let (m6id, parsed_sc) = compute_m6id(tx.clone(), old_value).into_diagnostic()?;
+        assert_eq!(parsed_sc, sc);
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, m6id, 0)
+            .into_diagnostic()?;
+        set_vote_count(
+            &mut rwtxn,
+            &dbs,
+            &sc,
+            m6id,
+            test_handler(&dbs)
+                .thresholds
+                .withdrawal_bundle_inclusion_threshold
+                + 1,
+        );
+
+        let Some(DepositsOrSuccessfulWithdrawal::M6Withdrawal {
+            sidechain_id,
+            m6id: accepted_m6id,
+            diff,
+            ..
+        }) = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&tx))
+            .into_diagnostic()?
+        else {
+            panic!("current validator accepts the no-fee-marker transaction as M6");
+        };
+        assert_eq!(sidechain_id, sc);
+        assert_eq!(accepted_m6id, m6id);
+        assert_eq!(diff.new_ctip.value, new_value);
+        assert_eq!(diff.removed_pending_withdrawal, m6id);
+        Ok(())
+    }
+
+    /// BIP 300 M6 is invalid if it has any additional OP_DRIVECHAIN outputs
+    /// after the first treasury output. The current validator only collects
+    /// active-slot OP_DRIVECHAIN outputs, so an extra inactive-slot
+    /// OP_DRIVECHAIN output is ignored and the withdrawal is still accepted.
+    #[test]
+    fn handle_m5_m6_accepts_m6_with_extra_inactive_drivechain_output() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        let inactive_sc = SidechainNumber(42);
+        let old_outpoint = OutPoint {
+            txid: Txid::from_byte_array([0x67; 32]),
+            vout: 0,
+        };
+        let old_value = Amount::from_sat(10_000);
+        let new_value = Amount::from_sat(9_000);
+        let fee = old_value - new_value;
+
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(
+                &mut rwtxn,
+                sc,
+                &Ctip {
+                    outpoint: old_outpoint,
+                    value: old_value,
+                },
+            )
+            .into_diagnostic()?;
+
+        let fee_marker = TxOut {
+            script_pubkey: ScriptBuf::new_op_return(
+                bitcoin::script::PushBytesBuf::try_from(fee.to_sat().to_be_bytes().to_vec())
+                    .unwrap(),
+            ),
+            value: Amount::ZERO,
+        };
+        let extra_drivechain = create_m5_deposit_output(inactive_sc, Amount::ZERO, Amount::ZERO);
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::locktime::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: old_outpoint,
+                ..TxIn::default()
+            }],
+            output: vec![
+                create_m5_deposit_output(sc, Amount::ZERO, new_value),
+                fee_marker,
+                extra_drivechain,
+            ],
+        };
+        assert_eq!(
+            parse_op_drivechain(tx.output[2].script_pubkey.as_bytes())
+                .expect("extra output should parse as OP_DRIVECHAIN")
+                .1,
+            inactive_sc,
+        );
+
+        let (m6id, parsed_sc) = compute_m6id(tx.clone(), old_value).into_diagnostic()?;
+        assert_eq!(parsed_sc, sc);
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, m6id, 0)
+            .into_diagnostic()?;
+        set_vote_count(
+            &mut rwtxn,
+            &dbs,
+            &sc,
+            m6id,
+            test_handler(&dbs)
+                .thresholds
+                .withdrawal_bundle_inclusion_threshold
+                + 1,
+        );
+
+        let Some(DepositsOrSuccessfulWithdrawal::M6Withdrawal {
+            sidechain_id,
+            m6id: accepted_m6id,
+            diff,
+            ..
+        }) = test_handler(&dbs)
+            .handle_m5_m6(&rwtxn, Cow::Borrowed(&tx))
+            .into_diagnostic()?
+        else {
+            panic!("current validator accepts the extra-OP_DRIVECHAIN transaction as M6");
+        };
+        assert_eq!(sidechain_id, sc);
+        assert_eq!(accepted_m6id, m6id);
+        assert_eq!(diff.new_ctip.value, new_value);
+        assert_eq!(diff.removed_pending_withdrawal, m6id);
         Ok(())
     }
 
@@ -2418,6 +2772,82 @@ mod tests {
             .handle_m1_propose_sidechain(&rwtxn, proposal, 200)
             .into_diagnostic()?;
         assert!(result.is_none(), "duplicate proposal should be ignored");
+        Ok(())
+    }
+
+    /// BIP 300 says an M1 is invalid if "There is already an M1 in this block".
+    /// The current collector only rejects duplicate `(slot, description_hash)`
+    /// proposals, so a single block can add multiple new sidechain proposals.
+    #[test]
+    fn connect_block_accepts_multiple_m1_proposals() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+
+        let proposal_1 = SidechainProposal {
+            sidechain_number: SidechainNumber(1),
+            description: SidechainDescription(vec![0x00, b'a']),
+        };
+        let proposal_id_1 = proposal_1.compute_id();
+        let proposal_2 = SidechainProposal {
+            sidechain_number: SidechainNumber(2),
+            description: SidechainDescription(vec![0x00, b'b']),
+        };
+        let proposal_id_2 = proposal_2.compute_id();
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M1ProposeSidechain(
+                            M1ProposeSidechain {
+                                sidechain_number: proposal_1.sidechain_number,
+                                description: proposal_1.description.clone(),
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M1ProposeSidechain(
+                            M1ProposeSidechain {
+                                sidechain_number: proposal_2.sidechain_number,
+                                description: proposal_2.description.clone(),
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()
+            .map_err(|e| {
+                miette::miette!(
+                    "current enforcer should accept/persist the multi-M1 block, \
+                     demonstrating the consensus-rule gap: {e:#}"
+                )
+            })?;
+
+        let stored_1 = dbs
+            .proposal_id_to_sidechain
+            .get(&rwtxn, &proposal_id_1)
+            .into_diagnostic()?;
+        let stored_2 = dbs
+            .proposal_id_to_sidechain
+            .get(&rwtxn, &proposal_id_2)
+            .into_diagnostic()?;
+        assert_eq!(stored_1.proposal, proposal_1);
+        assert_eq!(stored_2.proposal, proposal_2);
         Ok(())
     }
 
@@ -2560,6 +2990,82 @@ mod tests {
         Ok(())
     }
 
+    /// BIP 300 says an M2 is invalid if "An M2 is already in this block".
+    /// The current collector only rejects duplicate M2s for the same slot, so a
+    /// single block can ACK multiple proposals and mutate D1 more than once.
+    #[test]
+    fn connect_block_accepts_multiple_m2_acks_for_different_slots() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+
+        let sidechain_1 = test_sidechain(1, 0);
+        let proposal_id_1 = sidechain_1.proposal.compute_id();
+        let sidechain_2 = test_sidechain(2, 0);
+        let proposal_id_2 = sidechain_2.proposal.compute_id();
+        dbs.proposal_id_to_sidechain
+            .put(&mut rwtxn, &proposal_id_1, &sidechain_1)
+            .into_diagnostic()?;
+        dbs.proposal_id_to_sidechain
+            .put(&mut rwtxn, &proposal_id_2, &sidechain_2)
+            .into_diagnostic()?;
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M2AckSidechain(
+                            M2AckSidechain {
+                                sidechain_number: proposal_id_1.sidechain_number,
+                                description_hash: proposal_id_1.description_hash,
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M2AckSidechain(
+                            M2AckSidechain {
+                                sidechain_number: proposal_id_2.sidechain_number,
+                                description_hash: proposal_id_2.description_hash,
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()
+            .map_err(|e| {
+                miette::miette!(
+                    "current enforcer should accept/count the multi-M2 block, \
+                     demonstrating the consensus-rule gap: {e:#}"
+                )
+            })?;
+
+        let updated_1 = dbs
+            .proposal_id_to_sidechain
+            .get(&rwtxn, &proposal_id_1)
+            .into_diagnostic()?;
+        let updated_2 = dbs
+            .proposal_id_to_sidechain
+            .get(&rwtxn, &proposal_id_2)
+            .into_diagnostic()?;
+        assert_eq!(updated_1.status.vote_count, 1);
+        assert_eq!(updated_2.status.vote_count, 1);
+        Ok(())
+    }
+
     /// BIP 300: a proposal must fail once it has accumulated enough non-ack
     /// blocks that it can no longer reach the activation threshold, even before
     /// its max age. Regtest uses max_age=10, threshold=5, so max_fails=5.
@@ -2669,6 +3175,172 @@ mod tests {
         Ok(())
     }
 
+    /// BIP 300 M3 is invalid if the bundle hash "was rejected in the past".
+    /// The current DB only removes failed bundles from the pending set, so the
+    /// same M6ID can be proposed again after failure and regain ACK score 1.
+    #[test]
+    fn handle_m3_accepts_reproposal_after_bundle_failed() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let handler = test_handler(&dbs);
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+
+        let m6id = test_m6id(0xAA);
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, m6id, 0)
+            .into_diagnostic()?;
+
+        let failed_height = handler.thresholds.withdrawal_bundle_max_age as u32 + 1;
+        let failed = handler
+            .handle_failed_m6ids(&rwtxn, failed_height)
+            .into_diagnostic()?;
+        assert!(
+            failed
+                .0
+                .get(&sc)
+                .is_some_and(|failed| failed.values().any(|(failed_m6id, _)| *failed_m6id == m6id)),
+            "the seeded bundle must fail before testing reproposal"
+        );
+        failed
+            .apply(&mut rwtxn, &dbs.active_sidechains, failed_height)
+            .into_diagnostic()?;
+
+        let pending = dbs
+            .active_sidechains
+            .pending_m6ids()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert!(
+            !pending.contains_key(&m6id),
+            "failure removes the bundle from the only set checked by M3"
+        );
+
+        let reproposed = handler
+            .handle_m3_propose_bundle(&rwtxn, sc, m6id)
+            .into_diagnostic()
+            .expect("current validator accepts re-proposing a failed bundle");
+        assert_eq!(reproposed.sidechain_number, sc);
+        assert_eq!(reproposed.m6id, m6id);
+        Ok(())
+    }
+
+    /// BIP 300 M3: a block is invalid if it already has an M3 for the same
+    /// sidechain. The current coinbase-message collector does not track M3s, so
+    /// two different bundles for one sidechain are both inserted into D2.
+    #[test]
+    fn connect_block_accepts_multiple_m3_for_same_sidechain() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        let m6id_1_bytes = [0xA1; 32];
+        let m6id_2_bytes = [0xB2; 32];
+        let m6id_1 = M6id::from(m6id_1_bytes);
+        let m6id_2 = M6id::from(m6id_2_bytes);
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M3ProposeBundle(
+                            M3ProposeBundle {
+                                sidechain_number: sc,
+                                bundle_txid: m6id_1_bytes,
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                    TxOut {
+                        script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M3ProposeBundle(
+                            M3ProposeBundle {
+                                sidechain_number: sc,
+                                bundle_txid: m6id_2_bytes,
+                            },
+                        ))
+                        .into_diagnostic()?,
+                        value: Amount::ZERO,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()
+            .map_err(|e| {
+                miette::miette!(
+                    "current enforcer should accept/persist the multi-M3 block, \
+                     demonstrating the consensus-rule gap: {e:#}"
+                )
+            })?;
+
+        let pending = dbs
+            .active_sidechains
+            .pending_m6ids()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains_key(&m6id_1));
+        assert!(pending.contains_key(&m6id_2));
+        Ok(())
+    }
+
+    /// BIP 300 M3 is ignored if it is for a sidechain that doesn't exist. The
+    /// current validator treats that as a block error.
+    #[test]
+    fn connect_block_rejects_m3_for_inactive_sidechain_instead_of_ignoring() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let inactive_sc = SidechainNumber(42);
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![TxOut {
+                    script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M3ProposeBundle(
+                        M3ProposeBundle {
+                            sidechain_number: inactive_sc,
+                            bundle_txid: [0x42; 32],
+                        },
+                    ))
+                    .into_diagnostic()?,
+                    value: Amount::ZERO,
+                }],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        let err = test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .expect_err("current validator rejects M3 for an inactive sidechain");
+        assert!(matches!(
+            err,
+            error::ConnectBlock::M3ProposeBundle(
+                error::HandleM3ProposeBundle::InactiveSidechain { sidechain_number }
+            ) if sidechain_number == inactive_sc
+        ));
+        assert!(!err.is_fatal());
+        Ok(())
+    }
+
     // ── handle_m4_votes ──
 
     #[test]
@@ -2748,6 +3420,94 @@ mod tests {
             .handle_m4_votes(&rwtxn, &[0])
             .expect_err("upvote with no pending must error");
         assert!(matches!(err, error::HandleM4Votes::UpvoteFailed { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn handle_m4_votes_rejects_spec_vector_that_skips_empty_sidechain() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let empty_sc = SidechainNumber(1);
+        let non_empty_sc = SidechainNumber(2);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &empty_sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &non_empty_sc, &test_sidechain(2, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &non_empty_sc, test_m6id(0xAA), 0)
+            .into_diagnostic()?;
+
+        let m4 = M4AckBundles::OneByte { upvotes: vec![0] };
+        let err = test_handler(&dbs)
+            .handle_m4_ack_bundles(&rwtxn, BlockHash::all_zeros(), &m4)
+            .expect_err(
+                "current validator rejects BIP300 M4 vectors that omit sidechains with no pending bundles",
+            );
+        assert!(matches!(
+            err,
+            error::HandleM4AckBundles::Votes(error::HandleM4Votes::InvalidVotes {
+                expected: 2,
+                len: 1
+            })
+        ));
+        Ok(())
+    }
+
+    /// BIP 300 M4 is invalid if there are no pending bundles at all. The
+    /// current validator accepts an explicit abstain-only M4 and simply stores
+    /// no AckBundles diff.
+    #[test]
+    fn connect_block_accepts_explicit_m4_when_no_bundles_exist() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![TxOut {
+                    script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M4AckBundles(
+                        M4AckBundles::OneByte {
+                            upvotes: vec![M4AckBundles::ABSTAIN_ONE_BYTE],
+                        },
+                    ))
+                    .into_diagnostic()?,
+                    value: Amount::ZERO,
+                }],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        let event = test_handler(&dbs)
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+        let Event::ConnectBlock { block_info, .. } = event else {
+            panic!("expected connect-block event");
+        };
+        assert!(block_info.events.is_empty());
+        let block_diff = dbs
+            .block_hashes
+            .diff()
+            .get(&rwtxn, &block.header.block_hash())
+            .into_diagnostic()?;
+        assert!(
+            block_diff
+                .coinbase
+                .msgs
+                .iter()
+                .all(|msg| { !matches!(msg, diff::CoinbaseMsg::AckBundles(_)) }),
+            "accepted explicit M4 produced no effective diff because no bundles existed",
+        );
         Ok(())
     }
 
@@ -2876,6 +3636,66 @@ mod tests {
                 e.get_mut().vote_count = count;
             })
             .unwrap();
+    }
+
+    /// BIP 300 M4: a block in which an M6ID has votes greater than the
+    /// inclusion threshold must include the corresponding M6. The current
+    /// validator applies the threshold-crossing M4 and accepts the block even
+    /// when no M6 transaction is present.
+    #[test]
+    fn connect_block_accepts_m4_that_crosses_m6_threshold_without_m6() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let prev_hash = BlockHash::all_zeros();
+        let sc = SidechainNumber(1);
+        let m6id = test_m6id(0xA6);
+        let handler = test_handler(&dbs);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, m6id, 0)
+            .into_diagnostic()?;
+        set_vote_count(
+            &mut rwtxn,
+            &dbs,
+            &sc,
+            m6id,
+            handler.thresholds.withdrawal_bundle_inclusion_threshold,
+        );
+
+        let block = build_test_block(
+            prev_hash,
+            TestBlockParts {
+                extra_coinbase_outputs: vec![TxOut {
+                    script_pubkey: ScriptBuf::try_from(CoinbaseMessage::M4AckBundles(
+                        M4AckBundles::OneByte { upvotes: vec![0] },
+                    ))
+                    .into_diagnostic()?,
+                    value: Amount::ZERO,
+                }],
+                ..Default::default()
+            },
+        );
+
+        dbs.block_hashes
+            .put_headers(&mut rwtxn, &[(block.header, 0)])
+            .into_diagnostic()?;
+
+        handler
+            .connect_block(&mut rwtxn, &block)
+            .into_diagnostic()?;
+
+        let pending = dbs
+            .active_sidechains
+            .pending_m6ids()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?;
+        assert_eq!(
+            pending[&m6id].vote_count,
+            handler.thresholds.withdrawal_bundle_inclusion_threshold + 1,
+        );
+        Ok(())
     }
 
     #[test]
@@ -3126,6 +3946,70 @@ mod tests {
             error::HandleM4AckBundles::RepeatPreviousUpvotesMissingBundle { .. }
         ));
         assert!(!err.is_fatal(),);
+        Ok(())
+    }
+
+    #[test]
+    fn handle_m4_repeat_previous_rejects_shifted_index_after_prior_target_removed() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sc = SidechainNumber(1);
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sc, &test_sidechain(1, 0))
+            .into_diagnostic()?;
+
+        let removed_prior_target = test_m6id(0xAA);
+        let shifted_current_target = test_m6id(0xBB);
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, removed_prior_target, 0)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sc, shifted_current_target, 0)
+            .into_diagnostic()?;
+
+        let prior = diff::AckBundles({
+            let mut map = HashMap::new();
+            map.insert(
+                sc,
+                diff::AckBundleAction::Upvote {
+                    m6id: removed_prior_target,
+                    downvoted_others: vec![shifted_current_target],
+                },
+            );
+            map
+        });
+        prior
+            .apply(&mut rwtxn, &dbs.active_sidechains, 1)
+            .into_diagnostic()?;
+        let removed_pending_withdrawal_info = dbs
+            .active_sidechains
+            .pending_m6ids()
+            .get(&rwtxn, &sc)
+            .into_diagnostic()?[&removed_prior_target];
+        diff::M6 {
+            sidechain_number: sc,
+            new_ctip: Ctip {
+                outpoint: OutPoint::null(),
+                value: Amount::ZERO,
+            },
+            removed_pending_withdrawal: removed_prior_target,
+            removed_pending_withdrawal_index: 0,
+            removed_pending_withdrawal_info,
+        }
+        .apply(&mut rwtxn, &dbs.active_sidechains, 1)
+        .into_diagnostic()?;
+        let prev_hash = store_block_diff(&mut rwtxn, &dbs, BlockHash::all_zeros(), Some(prior));
+
+        let err = test_handler(&dbs)
+            .handle_m4_ack_bundles(&rwtxn, prev_hash, &M4AckBundles::RepeatPrevious)
+            .expect_err("current validator repeats the removed M6ID instead of the prior M4 index");
+        assert!(matches!(
+            err,
+            error::HandleM4AckBundles::RepeatPreviousUpvotesMissingBundle {
+                sidechain_number,
+                m6id
+            } if sidechain_number == sc && m6id == removed_prior_target
+        ));
         Ok(())
     }
 

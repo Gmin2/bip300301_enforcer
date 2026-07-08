@@ -732,6 +732,139 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ack_sidechain_undo_loses_replaced_active_sidechain() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sidechain_number = SidechainNumber(1);
+        let old_sidechain = test_sidechain(1, 10);
+        let old_m6id = test_m6id(0xAA);
+        let old_ctip = crate::types::Ctip {
+            outpoint: bitcoin::OutPoint::default(),
+            value: bitcoin::Amount::from_sat(10_000),
+        };
+        let replacement_sidechain = test_sidechain(1, 100);
+        let replacement_proposal_id = replacement_sidechain.proposal.compute_id();
+
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sidechain_number, &old_sidechain)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sidechain_number, &old_ctip)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sidechain_number, old_m6id, 10)
+            .into_diagnostic()?;
+        dbs.proposal_id_to_sidechain
+            .put(&mut rwtxn, &replacement_proposal_id, &replacement_sidechain)
+            .into_diagnostic()?;
+
+        let diff = AckSidechain {
+            id: replacement_proposal_id,
+            activated: true,
+        };
+        diff.apply(&mut rwtxn, &dbs, 101).into_diagnostic()?;
+        assert_eq!(
+            dbs.active_sidechains
+                .sidechain()
+                .get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .proposal
+                .description,
+            replacement_sidechain.proposal.description
+        );
+
+        diff.undo(&mut rwtxn, &dbs).into_diagnostic()?;
+        assert!(
+            dbs.active_sidechains
+                .sidechain()
+                .try_get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .is_none(),
+            "disconnecting a replacement activation deletes the active slot instead of restoring the previous sidechain"
+        );
+        assert!(
+            dbs.active_sidechains
+                .pending_m6ids()
+                .try_get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .is_none(),
+            "disconnecting a replacement activation also drops the previous sidechain's pending withdrawals"
+        );
+        assert!(
+            dbs.active_sidechains
+                .ctip()
+                .try_get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .is_some(),
+            "disconnecting a replacement activation leaves treasury state behind for the deleted active slot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ack_sidechain_apply_replacement_inherits_old_slot_state() -> Result<()> {
+        let (_dir, dbs) = create_test_dbs()?;
+        let mut rwtxn = dbs.write_txn().into_diagnostic()?;
+        let sidechain_number = SidechainNumber(1);
+        let old_sidechain = test_sidechain(1, 10);
+        let old_m6id = test_m6id(0xBB);
+        let old_ctip = crate::types::Ctip {
+            outpoint: bitcoin::OutPoint::default(),
+            value: bitcoin::Amount::from_sat(25_000),
+        };
+        let replacement_sidechain = test_sidechain(1, 100);
+        let replacement_proposal_id = replacement_sidechain.proposal.compute_id();
+
+        dbs.active_sidechains
+            .put_sidechain(&mut rwtxn, &sidechain_number, &old_sidechain)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_ctip(&mut rwtxn, sidechain_number, &old_ctip)
+            .into_diagnostic()?;
+        dbs.active_sidechains
+            .put_pending_m6id(&mut rwtxn, &sidechain_number, old_m6id, 10)
+            .into_diagnostic()?;
+        dbs.proposal_id_to_sidechain
+            .put(&mut rwtxn, &replacement_proposal_id, &replacement_sidechain)
+            .into_diagnostic()?;
+
+        let diff = AckSidechain {
+            id: replacement_proposal_id,
+            activated: true,
+        };
+        diff.apply(&mut rwtxn, &dbs, 101).into_diagnostic()?;
+
+        assert_eq!(
+            dbs.active_sidechains
+                .sidechain()
+                .get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .proposal
+                .description,
+            replacement_sidechain.proposal.description
+        );
+        let inherited_ctip = dbs
+            .active_sidechains
+            .ctip()
+            .get(&rwtxn, &sidechain_number)
+            .into_diagnostic()?;
+        assert_eq!(inherited_ctip.outpoint, old_ctip.outpoint);
+        assert_eq!(
+            inherited_ctip.value, old_ctip.value,
+            "replacement sidechain inherited the old sidechain's CTIP"
+        );
+        assert!(
+            dbs.active_sidechains
+                .pending_m6ids()
+                .get(&rwtxn, &sidechain_number)
+                .into_diagnostic()?
+                .contains_key(&old_m6id),
+            "replacement sidechain inherited the old sidechain's pending withdrawal"
+        );
+        Ok(())
+    }
+
     /// M4 votes index pending bundles by chronological position, so an M6
     /// apply/undo roundtrip (a reorg across a successful withdrawal) must
     /// restore the exact pending order.
